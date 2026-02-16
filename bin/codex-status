@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+source "$ROOT_DIR/src/codex_status_lib.sh"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  codex-status [options]
+
+Options:
+  --model MODEL         Requested model (default: gpt-5.3-codex)
+  --prompt PROMPT       Prompt text for codex exec (default: ping)
+  --sandbox MODE        Sandbox mode for codex exec (default: read-only)
+  --timeout SECONDS     Timeout for codex exec (default: 60)
+  --no-ephemeral        Disable --ephemeral
+  --json                Output as JSON
+  --debug               Show last log lines when status is UNKNOWN
+  -h, --help            Show this help
+EOF
+}
+
+require_command() {
+  local cmd
+  cmd="${1:-}"
+
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "missing dependency: $cmd" >&2
+    exit 1
+  fi
+}
+
+requested_model="${CODEX_STATUS_MODEL:-gpt-5.3-codex}"
+prompt="${CODEX_STATUS_PROMPT:-ping}"
+sandbox_mode="${CODEX_STATUS_SANDBOX:-read-only}"
+timeout_secs="${CODEX_STATUS_TIMEOUT:-60}"
+ephemeral="${CODEX_STATUS_EPHEMERAL:-1}"
+rust_log_value="${CODEX_STATUS_RUST_LOG:-codex_api::sse::responses=trace}"
+debug="${CODEX_STATUS_DEBUG:-0}"
+json_output=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --model)
+      requested_model="${2:-}"
+      shift 2
+      ;;
+    --prompt)
+      prompt="${2:-}"
+      shift 2
+      ;;
+    --sandbox)
+      sandbox_mode="${2:-}"
+      shift 2
+      ;;
+    --timeout)
+      timeout_secs="${2:-}"
+      shift 2
+      ;;
+    --no-ephemeral)
+      ephemeral="0"
+      shift
+      ;;
+    --json)
+      json_output=1
+      shift
+      ;;
+    --debug)
+      debug="1"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "unknown option: $1" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+require_command codex
+require_command jq
+require_command timeout
+
+workdir="$(mktemp -d "${TMPDIR:-/tmp}/codex-status.XXXXXX")"
+trap 'rm -rf "$workdir"' EXIT
+log_file="$workdir/out.log"
+: >"$log_file"
+
+ephemeral_args=()
+if [[ "$ephemeral" == "1" ]]; then
+  ephemeral_args+=(--ephemeral)
+fi
+
+set +e
+RUST_LOG="$rust_log_value" timeout "${timeout_secs}s" \
+  codex exec --skip-git-repo-check --json "${ephemeral_args[@]}" \
+  --sandbox "$sandbox_mode" --model "$requested_model" "$prompt" \
+  >"$log_file" 2>&1
+cmd_exit_code=$?
+set -e
+
+model="$(codex_status_extract_model_from_log "$log_file")"
+status="$(codex_status_classify "$requested_model" "$model")"
+updated_at="$(codex_status_now)"
+
+if [[ "$json_output" -eq 1 ]]; then
+  jq -n \
+    --arg status "$status" \
+    --arg requested "$requested_model" \
+    --arg actual "${model:-}" \
+    --arg updated "$updated_at" \
+    --argjson exit_code "$cmd_exit_code" \
+    '{status:$status,requested:$requested,actual:$actual,updated:$updated,exit_code:$exit_code}'
+else
+  codex_status_print_plain "$requested_model" "$model" "$status" "$updated_at"
+fi
+
+if [[ "$debug" == "1" && "$status" == "UNKNOWN" ]]; then
+  {
+    echo "debug_last_lines:"
+    tail -n 12 "$log_file"
+  } >&2
+fi
+
+exit 0
